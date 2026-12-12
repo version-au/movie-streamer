@@ -92,6 +92,27 @@ systemctl restart movie-streamer
 
 Open `http://<lxc-ip>:8080`.
 
+## Updating
+
+In the container's shell (Proxmox: select the container → **Console**, or
+`pct enter <CTID>` on the host), as root:
+
+```bash
+movie-streamer-update
+```
+
+The first time, if that command isn't there yet (installs from before it existed):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/version-au/movie-streamer/main/update.sh)
+```
+
+It downloads the latest version from GitHub, installs it and restarts the
+service. Your settings, stream key and queue are kept. If nothing changed it
+says so and does nothing. Restarting stops a movie that's streaming, so it asks
+first if one is (`-y` skips the question; `-f` reinstalls even when up to date).
+Reload the page afterwards (Ctrl+F5).
+
 ## Watch
 
 Open **⚙ Stream settings** in the web UI and enter the destination the same

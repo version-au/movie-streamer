@@ -68,6 +68,11 @@ usermod -aG video streamer
 mkdir -p /opt/movie-streamer
 cp -r app.py static requirements.txt /opt/movie-streamer/
 [ -d tests ] && cp -r tests /opt/movie-streamer/
+if [ -f update.sh ]; then   # "movie-streamer-update" gets the latest version from GitHub
+  install -m 755 update.sh /opt/movie-streamer/.update.sh.new
+  mv -f /opt/movie-streamer/.update.sh.new /opt/movie-streamer/update.sh
+  ln -sf /opt/movie-streamer/update.sh /usr/local/bin/movie-streamer-update
+fi
 python3 -m venv /opt/movie-streamer/venv
 /opt/movie-streamer/venv/bin/pip install -q -r /opt/movie-streamer/requirements.txt
 chown -R streamer:streamer /opt/movie-streamer
