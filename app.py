@@ -368,6 +368,9 @@ def prepare_sub():
 # resumes where it was.
 # --------------------------------------------------------------------------
 TS_PACKET = 188
+VIDEO_PID = 0x100            # ffmpeg's MPEG-TS muxer puts the first (video) stream here
+TAIL_SECONDS = 4             # stream kept in memory for the paused screen's picture
+TAIL_MAX_BYTES = 32 << 20
 QUEUE_FILE = STATE_DIR / "queue.json"
 
 
@@ -446,8 +449,13 @@ class Streamer:
         self.ts_head = 0.0                  # furthest timestamp sent to the relay
         self.prep_proc = None
         self.current = None                 # item being played
-        self.state = "idle"                 # idle | preparing | playing | failed
+        self.state = "idle"                 # idle | preparing | playing | paused | failed
         self.preparing_msg = None
+        self.seg_canvas = (1920, 1080)      # output frame size of the current movie
+        self.tail = deque()                 # (time, bytes): the last few seconds sent
+        self.tail_bytes = 0
+        self.paused_pos = None              # movie position while paused
+        self.pause_dir = None               # holds the paused picture while paused
         self.error = None
         self.queue = self._load_queue()
         self.log = deque(maxlen=300)
@@ -632,17 +640,94 @@ class Streamer:
         else:
             # first_pts=0 also covers small gaps at the start.
             cmd += ["-map", f"0:a:{audio_idx}", "-af", f"{pre}aresample=async=1:first_pts=0"]
-        if va:
-            cmd += ["-c:v", "h264_vaapi", "-profile:v", "high"]
-        elif nv:
-            cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-profile:v", "high"]
+        return cmd + Streamer.encode_args(bitrate, ts_offset)
+
+    @staticmethod
+    def encode_args(bitrate: str, ts_offset: float) -> list:
+        """Encoder + MPEG-TS output settings shared by movie segments and the paused
+        screen, so the relay sees the same kind of stream from both."""
+        if ENCODER in ("vaapi", "vaapi-amd"):
+            v = ["-c:v", "h264_vaapi", "-profile:v", "high"]
+        elif ENCODER == "nvenc":
+            v = ["-c:v", "h264_nvenc", "-preset", "p5", "-profile:v", "high"]
         else:
-            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-tune", "film", "-pix_fmt", "yuv420p"]
-        cmd += ["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", _double_rate(bitrate), "-g", "60",
-                "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "2", "-ar", "48000",
-                "-max_muxing_queue_size", "4096", "-max_interleave_delta", "0",
-                "-f", "mpegts", "-output_ts_offset", f"{ts_offset:.3f}", "pipe:1"]
-        return cmd
+            v = ["-c:v", "libx264", "-preset", "veryfast", "-tune", "film", "-pix_fmt", "yuv420p"]
+        return v + ["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", _double_rate(bitrate), "-g", "60",
+                    "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "2", "-ar", "48000",
+                    "-max_muxing_queue_size", "4096", "-max_interleave_delta", "0",
+                    "-f", "mpegts", "-output_ts_offset", f"{ts_offset:.3f}", "pipe:1"]
+
+    # ---- paused screen ----------------------------------------------------------
+    @staticmethod
+    def grab_last_frame(tail: bytes, workdir: Path):
+        """The last whole picture in the recently sent stream, as a JPEG (or None).
+        It's exactly what viewers saw: subtitles, letterbox and tone-mapping included."""
+        # Cut the tail where the last video packet starts: that one may be unfinished
+        # (the encoder was killed mid-frame) and would decode as a smeared picture.
+        cut = 0
+        for i in range(0, len(tail) - TS_PACKET + 1, TS_PACKET):
+            if tail[i] == 0x47 and tail[i + 1] & 0x40 and \
+                    ((tail[i + 1] & 0x1F) << 8 | tail[i + 2]) == VIDEO_PID:
+                cut = i
+        if cut < TS_PACKET * 64:
+            return None
+        ts, out = workdir / "tail.ts", workdir / "frame.jpg"
+        ts.write_bytes(tail[:cut])
+        try:
+            subprocess.run([FFMPEG, "-nostdin", "-hide_banner", "-v", "quiet", "-y",
+                            "-f", "mpegts", "-i", str(ts), "-map", "0:v:0", "-q:v", "2",
+                            "-update", "1", str(out)],
+                           capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            ts.unlink(missing_ok=True)
+        return out if out.is_file() and out.stat().st_size else None
+
+    @staticmethod
+    def compose_paused(frame, canvas: tuple, out: Path):
+        """The paused screen: the frame a little darker, a round pause icon in the
+        middle and "Paused" under it. Made once as a PNG, then looped."""
+        W, H = canvas
+        D = max(40, int(H * 0.2) // 2 * 2)              # icon size
+        bw, bh, gap = round(D * 0.13), round(D * 0.42), round(D * 0.13)
+        fs = max(14, int(H * 0.055))                    # label size
+        top = (H - D - gap - fs) // 2
+        bx, by = D // 2 - gap // 2 - bw, (D - bh) // 2
+        icon = (f"color=c=black@0:s={D}x{D}:d=1,format=rgba,"
+                f"geq=r=0:g=0:b=0:a='150*clip(W/2-hypot(X+0.5-W/2,Y+0.5-H/2),0,1)',"
+                f"drawbox=x={bx}:y={by}:w={bw}:h={bh}:color=white:t=fill:replace=1,"
+                f"drawbox=x={bx + bw + gap}:y={by}:w={bw}:h={bh}:color=white:t=fill:replace=1[icon]")
+        bg = f"[0:v]scale={W}:{H},setsar=1,format=rgba,drawbox=x=0:y=0:w=iw:h=ih:color=black@0.35:t=fill[bg]"
+        font = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+        font = f"fontfile={font.as_posix()}" if font.is_file() else "font=Sans"
+        label = (f",drawtext={font}:text=Paused:fontsize={fs}:fontcolor=white:"
+                 f"x=(w-text_w)/2:y={top + D + gap}:shadowcolor=black@0.7:shadowx=2:shadowy=2")
+        src = ["-i", str(frame)] if frame else ["-f", "lavfi", "-i", f"color=c=black:s={W}x{H}:d=1"]
+        err = ""
+        for text in (label, ""):           # without the label if drawtext isn't available
+            graph = f"{bg};{icon};[bg][icon]overlay=x={(W - D) // 2}:y={top}{text},format=rgb24[v]"
+            r = subprocess.run([FFMPEG, "-nostdin", "-hide_banner", "-v", "error", "-y", *src,
+                                "-filter_complex", graph, "-map", "[v]", "-frames:v", "1", str(out)],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and out.is_file():
+                return
+            err = r.stderr.strip()[-300:]
+        raise RuntimeError(err or "couldn't make the paused picture")
+
+    @staticmethod
+    def paused_command(img: Path, bitrate: str, ts_offset: float, progress_fd: int) -> list:
+        """Loop the paused picture with silent audio, paced in real time."""
+        cmd = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats",
+               "-progress", f"pipe:{progress_fd}"]
+        up = ""
+        if ENCODER in ("vaapi", "vaapi-amd"):
+            cmd += ["-init_hw_device", f"vaapi=va:{VAAPI_DEVICE}", "-filter_hw_device", "va"]
+            up = ",hwupload"
+        cmd += ["-re", "-loop", "1", "-framerate", "25", "-i", str(img),
+                "-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                "-filter_complex", f"[0:v]format=nv12{up}[v]", "-map", "[v]", "-map", "1:a"]
+        return cmd + Streamer.encode_args(bitrate, ts_offset)
 
     # ---- public controls ----------------------------------------------------------
     def play(self, item: dict):
@@ -689,7 +774,7 @@ class Streamer:
         with self.lock:
             if not self.queue:
                 raise ValueError("Queue is empty")
-            if self.state in ("playing", "preparing"):
+            if self.state in ("playing", "preparing", "paused"):
                 return
             item = self.queue.pop(0)
             self._save_queue()
@@ -713,9 +798,37 @@ class Streamer:
             self.reconnects.clear()
             self._begin(self.current, pos)
 
+    def pause(self):
+        with self.lock:
+            if self.state != "playing" or not self.current:
+                raise ValueError("Nothing is playing")
+            pos = self._position()
+            self._kill_segment()
+            with self.wlock:                 # the old pump can't add to the tail now
+                tail = b"".join(c for _, c in self.tail)
+                self.tail.clear()
+                self.tail_bytes = 0
+            self._drop_pause()
+            self.pause_dir = Path(tempfile.mkdtemp(prefix="moviestream-pause-"))
+            self.paused_pos = pos
+            self.progress = {}
+            self.state = "paused"
+            self.log.append(f"⏸ Paused at {_fmt(pos)}")
+            threading.Thread(target=self._run_pause, args=(self.seg_gen, tail, self.seg_canvas),
+                             daemon=True).start()
+
+    def resume(self):
+        with self.lock:
+            if self.state != "paused" or not self.current:
+                raise ValueError("Not paused")
+            self.log.append(f"▶ Resumed at {_fmt(self.paused_pos)}")
+            self.reconnects.clear()
+            self._begin(self.current, self.paused_pos)
+
     def stop(self):
         with self.lock:
             self._kill_segment()
+            self._drop_pause()
             if self.current:
                 self.log.append("■ Stopped")
             self.current = None
@@ -725,8 +838,65 @@ class Streamer:
             self._stop_relay()
 
     # ---- internals ----------------------------------------------------------------
+    def _drop_pause(self):
+        self.paused_pos = None
+        d, self.pause_dir = self.pause_dir, None
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _run_pause(self, gen: int, tail: bytes, canvas: tuple):
+        """Send the paused screen (last frame + icon + "Paused", silent audio) until resumed."""
+        try:
+            with self.lock:
+                d, item = self.pause_dir, self.current
+                if gen != self.seg_gen or not d or not item:
+                    return
+            img = d / "paused.png"
+            if not img.is_file():
+                frame = self.grab_last_frame(tail, d)
+                if not frame:
+                    self.log.append("Couldn't capture the picture; showing a dark paused screen")
+                self.compose_paused(frame, canvas, img)
+            with self.lock:
+                if gen != self.seg_gen:
+                    return
+                relay = self._ensure_relay()
+                offset = max(time.monotonic() - self.relay_t0 + 1.0, self.ts_head + 0.5)
+                pr, pw = os.pipe()
+                try:
+                    cmd = self.paused_command(img, validate_bitrate(item["opts"]), offset, pw)
+                    seg = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, pass_fds=(pw,),
+                                           start_new_session=True)
+                except Exception:
+                    os.close(pr)
+                    raise
+                finally:
+                    os.close(pw)
+                self.seg = seg
+                self.seg_ts_offset = offset
+            threading.Thread(target=self._read_progress, args=(gen, pr, False), daemon=True).start()
+            threading.Thread(target=self._read_log, args=(gen, seg, None), daemon=True).start()
+            self._pump(gen, seg, relay, keep_tail=False)
+            code = seg.wait()
+        except Exception as e:  # noqa: BLE001
+            with self.lock:
+                if gen == self.seg_gen:
+                    self.log.append(f"Couldn't show the paused screen: {e}")
+            return
+        with self.lock:
+            if gen == self.seg_gen:
+                self.seg = None
+                if self.relay and self.relay.poll() is None:
+                    self.log.append(f"Paused screen stopped (exit {code}); press Resume to carry on")
+                # otherwise the relay died and _watch_relay restarts the paused screen
+
     def _begin(self, item: dict, pos: float):
         self._kill_segment()
+        self._drop_pause()
+        with self.wlock:
+            self.tail.clear()
+            self.tail_bytes = 0
         gen = self.seg_gen
         if item is not self.current:
             self.log.append(f"▶ {item['name']}")
@@ -758,6 +928,7 @@ class Streamer:
         else:
             self.log.append("Queue finished")
             self._kill_segment()
+            self._drop_pause()
             self.current = None
             self.state = "idle"
             self.progress = {}
@@ -767,6 +938,7 @@ class Streamer:
         self.log.append(msg)
         self.error = msg
         self._kill_segment()
+        self._drop_pause()
         self.state = "failed"
         self._stop_relay()
 
@@ -819,6 +991,13 @@ class Streamer:
                            "Check the server address/stream key and that the VPS is up.")
                 return
             item = self.current
+            if self.state == "paused":
+                self.log.append(f"Stream to the server stopped (exit {code}); "
+                                "showing the paused screen again in 3s")
+                self._kill_segment()
+                gen = self.seg_gen
+                threading.Timer(3, self._restart_pause, args=(gen, item)).start()
+                return
             pos = max(0.0, self._position() - 2)
             self.log.append(f"Stream to the server stopped (exit {code}); "
                             f"restarting in 3s at {_fmt(pos)}")
@@ -830,6 +1009,12 @@ class Streamer:
         with self.lock:
             if gen == self.seg_gen and self.current is item:
                 self._begin(item, pos)
+
+    def _restart_pause(self, gen: int, item: dict):
+        with self.lock:
+            if gen == self.seg_gen and self.current is item and self.state == "paused":
+                threading.Thread(target=self._run_pause, args=(gen, b"", self.seg_canvas),
+                                 daemon=True).start()
 
     def _run_segment(self, gen: int, item: dict, pos: float):
         tmpdir = None
@@ -872,6 +1057,7 @@ class Streamer:
                 self.log.append("$ " + " ".join(_quote(c) for c in cmd))
                 self.seg = seg
                 self.seg_ts_offset = offset
+                self.seg_canvas = canvas
                 self.state = "playing"
                 self.preparing_msg = None
             threading.Thread(target=self._read_progress, args=(gen, pr), daemon=True).start()
@@ -903,8 +1089,9 @@ class Streamer:
                     self._fail(msg)
             # otherwise the relay died and _watch_relay handles the reconnect
 
-    def _pump(self, gen: int, seg, relay):
-        """Copy whole TS packets from the segment encoder into the relay."""
+    def _pump(self, gen: int, seg, relay, keep_tail: bool = True):
+        """Copy whole TS packets from the segment encoder into the relay. With keep_tail,
+        the last few seconds are also kept, for the paused screen's picture."""
         fd = seg.stdout.fileno()
         rem = b""
         while True:
@@ -928,8 +1115,16 @@ class Streamer:
                         mv = mv[relay.stdin.write(mv):]
                 except (OSError, ValueError):
                     break                     # relay gone; _watch_relay deals with it
+                if keep_tail:
+                    now = time.monotonic()
+                    self.tail.append((now, data[:n]))
+                    self.tail_bytes += n
+                    while len(self.tail) > 1 and (now - self.tail[0][0] > TAIL_SECONDS or
+                                                  self.tail_bytes > TAIL_MAX_BYTES):
+                        self.tail_bytes -= len(self.tail.popleft()[1])
 
-    def _read_progress(self, gen: int, fd: int):
+    def _read_progress(self, gen: int, fd: int, track: bool = True):
+        """track=False (paused screen): only keep ts_head moving, not the movie position."""
         cur = {}
         with os.fdopen(fd, "r", errors="replace") as f:
             for line in f:
@@ -939,7 +1134,8 @@ class Streamer:
                     if gen == self.seg_gen:
                         t = _out_time(cur)
                         if t is not None:
-                            self.progress = dict(cur)
+                            if track:
+                                self.progress = dict(cur)
                             self.ts_head = max(self.ts_head, self.seg_ts_offset + t)
                     cur = {}
 
@@ -952,7 +1148,7 @@ class Streamer:
             line = raw.decode("utf-8", "replace").rstrip()
             if not line or "Could not find codec parameters" in line or "analyzeduration" in line:
                 continue
-            if any(m in line for m in self.HW_ERR):
+            if item and any(m in line for m in self.HW_ERR):
                 hw_errors += 1
                 if hw_errors == 1:
                     self.log.append(line)
@@ -982,7 +1178,8 @@ class Streamer:
         with self.lock:
             pos = None
             if self.current:
-                pos = self._position() if self.state == "playing" else self.seg_start
+                pos = (self._position() if self.state == "playing" else
+                       self.paused_pos if self.state == "paused" else self.seg_start)
             return {
                 "state": self.state,
                 "preparing": self.preparing_msg if self.state == "preparing" else None,
@@ -1088,6 +1285,16 @@ def api_skip():
 @app.post("/api/seek")
 def api_seek():
     return _api(lambda: streamer.seek(float(_body().get("position", 0))))
+
+
+@app.post("/api/pause")
+def api_pause():
+    return _api(streamer.pause)
+
+
+@app.post("/api/resume")
+def api_resume():
+    return _api(streamer.resume)
 
 
 @app.post("/api/stop")

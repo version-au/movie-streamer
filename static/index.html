@@ -46,6 +46,7 @@
   .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
   .dot.live { background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 25%, transparent); }
   .dot.err { background: var(--err); }
+  .dot.paused { background: var(--accent); }
   .dot.prep { background: var(--accent); animation: pulse 1s ease-in-out infinite alternate; }
   @keyframes pulse { from { opacity: .3; } to { opacity: 1; } }
   #nowTitle { font-weight: 600; flex: 1; min-width: 0; overflow: hidden;
@@ -178,6 +179,7 @@
     <span id="nowTitle"></span>
     <span id="nowStats"></span>
     <button class="btn small" id="nextBtn" title="Play the next movie in the queue">⏭ Next</button>
+    <button class="btn small" id="pauseBtn" title="Viewers see the paused picture until you resume">⏸ Pause</button>
     <button class="btn small danger" id="stopBtn">■ Stop</button>
   </div>
   <div class="seek disabled" id="seek" role="slider" tabindex="0" aria-label="Position — click to jump"
@@ -502,13 +504,14 @@ async function submitMovie(mode) {
 
 /* ---------- now playing ---------- */
 let last = null, seekHold = 0, lastQueueSig = "";
-const active = (s) => s && (s.state === "playing" || s.state === "preparing");
+const active = (s) => s && (s.state === "playing" || s.state === "preparing" || s.state === "paused");
 
 async function control(url, opts) {
   try { await api(url, opts || post()); } catch (e) { alert(e.message); }
   pollStatus();
 }
 $("#stopBtn").addEventListener("click", () => control("/api/stop"));
+$("#pauseBtn").addEventListener("click", () => control(last && last.state === "paused" ? "/api/resume" : "/api/pause"));
 $("#nextBtn").addEventListener("click", () => control("/api/skip"));
 $("#qStart").addEventListener("click", () => control("/api/queue/start"));
 $("#qClear").addEventListener("click", () => { if (confirm("Remove everything from the queue?")) control("/api/queue/clear"); });
@@ -588,9 +591,11 @@ async function pollStatus() {
   const now = $("#now"), cur = s.current;
   if (!cur) { now.classList.remove("show"); return; }
   now.classList.add("show");
-  const failed = s.state === "failed";
-  $("#nowDot").className = "dot" + (s.state === "preparing" ? " prep" : s.state === "playing" ? " live" : failed ? " err" : "");
-  $("#nowTitle").textContent = (s.state === "preparing" ? s.preparing + "… " : s.state === "playing" ? "Streaming: " : failed ? "Failed: " : "") + cur.name;
+  const failed = s.state === "failed", paused = s.state === "paused";
+  $("#nowDot").className = "dot" + (s.state === "preparing" ? " prep" : s.state === "playing" ? " live" : paused ? " paused" : failed ? " err" : "");
+  $("#nowTitle").textContent = (s.state === "preparing" ? s.preparing + "… " : s.state === "playing" ? "Streaming: " : paused ? "Paused: " : failed ? "Failed: " : "") + cur.name;
+  $("#pauseBtn").style.display = s.state === "playing" || paused ? "" : "none";
+  $("#pauseBtn").textContent = paused ? "▶ Resume" : "⏸ Pause";
   duration = cur.duration || 0;
   const stats = [];
   if (s.speed) stats.push(s.speed.trim());

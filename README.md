@@ -125,7 +125,10 @@ the service user). The panel shows the matching VLC URL: in VLC use
   so VLC keeps playing across seeks and queue changes. Every movie is
   letterboxed to the same 16:9 frame. If the connection to the VPS drops, it
   reconnects and resumes where it was (gives up after 5 drops in 3 minutes).
-- Live position, speed and the ffmpeg log in the page; Next and Stop buttons
+- **Pause:** viewers see the last picture, a little darker, with a pause icon and
+  "Paused" in the middle (and silence) until you press Resume. Seeking while
+  paused resumes at the new spot.
+- Live position, speed and the ffmpeg log in the page; Next, Pause and Stop buttons
 - Runs under systemd, so it starts on boot and restarts if it crashes
 
 ## Settings (`/etc/movie-streamer.env`)
